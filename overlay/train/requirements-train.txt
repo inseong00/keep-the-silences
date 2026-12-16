@@ -1,0 +1,7 @@
+# Training-only dependencies for the foley-omni env (inference deps are in ../requirements.txt)
+wandb
+matplotlib        # train/logging_utils.py -- mel/spectrogram panels logged to wandb
+GitPython         # train/logging_utils.py:149 -- records the commit each run was launched from
+# av-benchmark evaluation runs as a subprocess in the `foley-avbench` conda env
+# (av_bench installed editable) - do NOT install av_bench here.
+safetensors

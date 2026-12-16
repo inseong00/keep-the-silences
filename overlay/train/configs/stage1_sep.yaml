@@ -1,0 +1,112 @@
+# Keep the Silences — Stage 1: separation (mixture -> stem), paper §3, Eq. (1)
+#
+#   torchrun --nproc_per_node=8 -m train.train --config train/configs/stage1_sep.yaml [key=value ...]
+#
+# Feed-forward at the clean endpoint: the mixture latent goes in at t=0 and the
+# negated output is the stem prediction (no time sampling, no solver, no CFG).
+# Full fine-tuning of the pre-trained Foley-Omni v2st checkpoint.
+#
+# After training, synthesize the post-hoc EMA at an on-snapshot step
+# (a multiple of ema.checkpoint_every) and use it as Stage 2's init_checkpoint:
+#   python train/synthesize_ema.py --exp_id outputs/stage1_sep_text \
+#       --sigma_rel 0.05 --step 2000 --output outputs/stage1_sep_text/model_ema_step2000.pth
+
+exp_id: stage1_sep_text
+output_dir: ./outputs/${exp_id}
+seed: 42
+debug: false                      # forces log/val/eval intervals to tiny values
+
+wandb:
+  project: keep-the-silences
+  entity: null
+  mode: online                    # online | offline | disabled
+  tags: [stage1, sep, text_sync]
+
+task:
+  sep_prob: 1.0                   # every sample is feed-forward mixture -> stem
+  val_subsets: auto               # auto -> [sep]
+
+# data (output of train/prepare_data.py + train/extract_selva_sync.py)
+data_dir: ./data/stems
+# sync_feature MUST match between training and inference of a checkpoint:
+#   sync        group-shared vanilla Synchformer features (mixture-level)
+#   selva_sync  per-track text-conditioned Synchformer (SelVA TextSynch) — "text" in the paper
+sync_feature: selva_sync
+num_workers: 4
+
+# model
+ckpt_dir: ./ckpts
+init_checkpoint: ./ckpts/Foley-Omni/v2st.pth
+sample_rate: 16000
+gradient_checkpointing: true
+
+lora:
+  enable: false                   # full fine-tuning (LoRA kept only for ablations)
+  r: 64
+  alpha: 64
+
+# flow matching (used by the generation task only)
+shift: 5.0                        # matches the inference solver shift
+use_timestep_weight: true
+
+# CFG dropout is off for Stage 1: the text selects the target stem, so
+# dropping it would make the regression ill-posed
+null_video_prob: 0.0              # clip + sync jointly zeroed
+null_text_prob: 0.0               # text replaced by T5("")
+sample_posterior: true            # posterior-sample the stem target latent
+
+# optimization (paper §5.1: AdamW, lr 1e-5, global batch 64)
+lr: 1.0e-5
+betas: [0.9, 0.95]
+weight_decay: 0.01
+warmup_steps: 200
+lr_schedule: constant             # constant | cosine
+lr_min: 1.0e-6
+max_grad_norm: 1.0
+batch_size_per_gpu: 8             # 8 GPUs x 8 = 64. On 4 GPUs pass grad_accum_steps=2
+grad_accum_steps: 1
+max_steps: 2000
+
+grad_drop:
+  enable: false
+  mode: fixed
+  fixed_threshold: 15.0
+  multiplier: 3.0
+  window: 100
+  min_history: 20
+  warmup_exempt_steps: 250
+  max_consecutive: 5
+
+# post-hoc EMA (Karras et al., 2024); evaluated weights use sigma_rel 0.05.
+# Each snapshot is ~22 GB per sigma_rel for full fine-tuning — delete after synthesis.
+# Synthesize only at snapshot steps: off-snapshot targets are ill-conditioned.
+ema:
+  enable: true
+  sigma_rels: [0.05, 0.1]         # >= 2 required for post-hoc synthesis
+  update_every: 1
+  start: 0
+  checkpoint_every: 500
+
+# logging / validation / checkpointing
+log_text_interval: 50
+log_extra_interval: 500
+val_interval: 100                 # val MSE (logged only; not a selection criterion)
+ckpt_interval: null
+resume: null                      # dir containing resume.pth
+overfit_single_batch: false
+
+# av-benchmark evaluation, run as a subprocess in the foley-avbench env
+eval_interval: 250
+save_eval_interval: 250
+eval:
+  enabled: true
+  python: ${oc.env:AVBENCH_PYTHON,python}
+  gt_cache: ${data_dir}/eval_cache/val
+  intervals: ${data_dir}/intervals_val.json   # optional; adds delta_db (ΔdB_act-inact)
+  audio_length: 10.0
+  sample_steps: 50
+  solver_name: unipc
+  guidance_scale: 5.0
+  max_eval_samples: 128
+  batch_size: 8
+  preview_videos: 16
